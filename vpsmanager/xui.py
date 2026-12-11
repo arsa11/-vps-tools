@@ -67,7 +67,7 @@ def choose_access():
     choice=input('Выбор [1]: ').strip() or '1'
     if choice not in ('1','2'): raise Error('Выберите 1 или 2.')
     if choice=='2':
-        print('Без настроенного сертификата панель будет доступна по HTTP: логин и пароль передаются без HTTPS. Настройте SSL в разделе 6.')
+        print('Без настроенного сертификата панель будет доступна по HTTP: логин и пароль передаются без HTTPS. Настройте SSL в разделе «3x-ui → SSL-сертификат».')
         confirm('Открыть доступ к панели по сети')
     return '127.0.0.1' if choice=='1' else '0.0.0.0'
 
@@ -186,9 +186,9 @@ def configure():
     new['webPort']=port(input('Порт ['+str(old.get('webPort'))+']: ') or old.get('webPort'))
     new['webListen']=str(__import__('ipaddress').ip_address(input('Адрес привязки ['+str(old.get('webListen') or '0.0.0.0')+']: ') or old.get('webListen') or '0.0.0.0'))
     if new['webPort']!=old.get('webPort'): free_port(new['webPort'],new['webListen'])
-    if input('Создать случайный webBasePath? [y/N]: ').lower()=='y': new['webBasePath']='/'+secrets.token_urlsafe(18)+'/'
+    if input('Создать случайный webBasePath? [да/НЕТ]: ').strip().lower() in ('да','д','yes','y'): new['webBasePath']='/'+secrets.token_urlsafe(18)+'/'
     if new['webListen'] not in ('127.0.0.1','::1') and not new.get('webCertFile'):
-        print('Панель будет доступна по HTTP без шифрования. Для HTTPS настройте сертификат в разделе 6.')
+        print('Панель будет доступна по HTTP без шифрования. Для HTTPS настройте сертификат в разделе «3x-ui → SSL-сертификат».')
         confirm('Разрешить внешний доступ без HTTPS')
     confirm('Изменить настройки доступа к панели')
     tx=Transaction('panel settings',PANEL_PATHS,undo_panel(),300).arm()

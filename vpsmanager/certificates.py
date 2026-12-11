@@ -40,7 +40,10 @@ def is_ip(identity):
 
 def certificates():
     supported(); identity=hostname(input('Домен или публичный IP сертификата: ').strip())
-    mode=input('issue — выпуск / existing — существующий [issue]: ').strip() or 'issue'
+    print('1. Выпустить новый сертификат Let’s Encrypt\n2. Подключить сертификат из файлов PEM\n0. Отмена')
+    mode=input('Выбор [1]: ').strip() or '1'
+    if mode=='0': return
+    mode={'1':'issue','2':'existing'}.get(mode,mode)
     if mode not in ('issue','existing'): raise Error('Неизвестный режим.')
     destination=private_dir(Path('/etc/vps-manager/certs')/identity)
     cert=destination/'fullchain.pem'; key=destination/'privkey.pem'

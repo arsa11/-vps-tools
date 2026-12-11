@@ -2,22 +2,34 @@
 import argparse, json, os, sys
 from pathlib import Path
 from .core import Error, STATE, active, display_version, confirm, lock, private_dir, read, redact, root, run, supported, write
-from . import backup, system, network, xui, proxy, certificates, security, updates
+from . import backup, system, network, xui, proxy, certificates, security, updates, dashboard, ip_edit
 from .transaction import Transaction, finish, rollback
 
-def select(title,choices):
+def select(title,choices,header=None,back="Назад",refresh=False,intro=None):
     while True:
         print('\n'+title)
+        if header: header()
+        if intro: print(intro)
         for index,(label,_) in enumerate(choices,1): print(str(index)+'. '+label)
-        print('0. Назад / выход')
-        answer=input('Выбор: ').strip()
+        if refresh: print('Enter. Обновить состояние')
+        print('0. '+back)
+        answer=input('Выберите пункт: ').strip()
         if answer=='0': return
-        if not answer.isdigit() or not 1<=int(answer)<=len(choices): print('Неизвестный пункт.'); continue
+        if refresh and not answer: continue
+        if not answer.isascii() or not answer.isdigit() or len(answer)>8 or not 1<=int(answer)<=len(choices): print(f'Такого пункта нет. Введите число от 0 до {len(choices)}.'); continue
         try: choices[int(answer)-1][1]()
-        except (Error,OSError,ValueError,KeyError) as e: print('Ошибка:',redact(str(e)))
+        except (Error,OSError,ValueError,KeyError) as e:
+            if str(e)=='Операция отменена.': print('Операция отменена. Возвращаемся в меню.')
+            else: print('Не удалось выполнить действие:',redact(str(e)))
         except KeyboardInterrupt: print('\nОперация прервана; проверьте список транзакций, если был запущен откат.')
 
-def report(): system.print_report(system.diagnostics(input('Включить внешние DNS/HTTPS-проверки? [y/N]: ').lower()=='y'))
+def report():
+    online=input('Проверить также интернет и внешние DNS? [да/НЕТ]: ').strip().lower() in ('да','д','y','yes')
+    result=system.diagnostics(online)
+    dashboard.print_diagnostics(result)
+    if input('Показать полный технический отчёт? [да/НЕТ]: ').strip().lower() in ('да','д','y','yes'):
+        system.print_report(result)
+
 def backup_create():
     root(); print('Создана копия:',backup.create())
 def backup_list():
@@ -26,9 +38,32 @@ def backup_list():
         if path.is_dir():
             try: m=backup.verify(path); print(path.name,m.get('label'),'OK')
             except (Error,OSError,ValueError,KeyError): print(path.name,'ERROR — неполная или повреждённая копия')
-def backup_verify(): print('OK:',len(backup.verify(input('Каталог копии: ').strip())['records']),'записей')
+def choose_backup():
+    folder=STATE/'backups'
+    paths=sorted((p for p in folder.iterdir() if p.is_dir() and not p.is_symlink()),reverse=True) if folder.exists() else []
+    print('Выберите резервную копию (новые сверху):')
+    for i,path in enumerate(paths,1):
+        try: label=read(path/'manifest.json').get('label','')
+        except (OSError,ValueError,AttributeError): label='нет читаемого манифеста'
+        print(f'{i}. {path.name} — {redact(str(label))}')
+    if not paths: print('Локальных копий пока нет.')
+    print(f'{len(paths)+1}. Ввести путь к другой копии\n0. Назад')
+    while True:
+        value=input('Выбор: ').strip()
+        if value in ('0',''): return None
+        if value.lower() in ('п','p') or value==str(len(paths)+1):
+            path=input('Полный путь к каталогу копии: ').strip()
+            return Path(path).resolve() if path else None
+        if value.isascii() and value.isdigit() and len(value)<9 and 1<=int(value)<=len(paths): return paths[int(value)-1]
+        print('Выберите номер из списка или 0.')
+
+def backup_verify():
+    source=choose_backup()
+    if source is not None: print('Копия проверена:',len(backup.verify(source)['records']),'записей')
 def backup_restore():
-    supported(); source=Path(input('Каталог копии: ').strip()).resolve(); manifest=backup.verify(source)
+    supported(); source=choose_backup()
+    if source is None: return
+    manifest=backup.verify(source)
     print('Будут восстановлены:',*manifest['roots'],sep='\n'); confirm('Заменить перечисленные пути содержимым копии')
     # Snapshot the current state before restoring another point in time.
     undo=xui.undo_panel()+[{'args':['networkctl','reload'],'required':False},{'args':['systemctl','try-restart','systemd-resolved'],'required':False}]
@@ -36,22 +71,56 @@ def backup_restore():
     try:
         was=active('x-ui'); run(['systemctl','stop','x-ui'],check=False); backup.restore(source); run(['systemctl','daemon-reload'])
         if was: run(['systemctl','start','x-ui']); xui.panel_health()
-        if input('Копия включает сеть. Применить netplan/networkd/NetworkManager сейчас? [y/N]: ').lower()=='y':
+        if input('Копия включает сеть. Применить netplan/networkd/NetworkManager сейчас? [да/НЕТ]: ').strip().lower() in ('да','д','yes','y'):
             if list(Path('/etc/netplan').glob('*.yaml')): run(['netplan','apply'],timeout=60)
             elif active('NetworkManager'): run(['nmcli','connection','reload'])
             elif active('systemd-networkd'): run(['networkctl','reload'])
         finish(tx,'Восстановленное состояние проверено, SSH доступен')
     except BaseException: tx.rollback(); raise
 
-def transactions():
-    root=STATE/'transactions'
-    for path in sorted(root.iterdir()) if root.exists() else []:
-        if (path/'transaction.json').exists():
-            d=read(path/'transaction.json'); print(d['id'],d['label'],d['status'])
+TRANSACTION_STATES={'prepared':'подготовлено','armed':'ожидает подтверждения','rolling_back':'идёт откат','failed':'ошибка отката','committed':'подтверждено','rolled_back':'отменено'}
+
+def transaction_entries():
+    import re
+    folder=STATE/'transactions'
+    entries=[]
+    for path in folder.iterdir() if folder.exists() else []:
+        if path.is_symlink() or not path.is_dir() or not re.fullmatch('[0-9a-f]{32}',path.name): continue
+        manifest=path/'transaction.json'
+        if not manifest.is_file() or manifest.is_symlink(): continue
+        try:
+            data=read(manifest)
+            if not isinstance(data,dict) or data.get('id')!=path.name or not isinstance(data.get('status'),str): raise ValueError('Некорректная запись')
+            entries.append((path,data,manifest.stat().st_mtime))
+        except (OSError,ValueError): print('Не удалось прочитать транзакцию:',path.name)
+    return sorted(entries,key=lambda entry:(entry[2],entry[0].name),reverse=True)
+
+def transaction_label(data):
+    return redact(str(data.get('label','Без названия')))+' — '+TRANSACTION_STATES.get(data['status'],data['status'])
+
+def transactions(raw=False):
+    entries=transaction_entries()
+    if not entries and not raw: print('История изменений пока пуста.')
+    for path,data,_ in entries:
+        if raw: print(path.name,data.get('label',''),data['status'])
+        else: print(transaction_label(data),'| ID:',path.name)
+
 def transaction_rollback():
-    root(); ident=input('ID транзакции: ').strip()
-    if not __import__('re').fullmatch('[0-9a-f]{32}',ident): raise Error('Некорректный ID.')
-    rollback(STATE/'transactions'/ident)
+    root()
+    entries=[(path,data) for path,data,_ in transaction_entries() if data['status'] in ('armed','rolling_back','failed')]
+    if not entries: print('Нет незавершённых изменений для отката. Для восстановления старого состояния используйте резервные копии.'); return
+    print('Выберите незавершённое изменение. Откат восстановит файлы из резервной копии и может перезапустить службы.')
+    for i,(path,data) in enumerate(entries,1): print(f'{i}. {transaction_label(data)}')
+    print('0. Назад')
+    while True:
+        choice=input('Выбор: ').strip()
+        if choice in ('0',''): return
+        if choice.isascii() and choice.isdigit() and len(choice)<9 and 1<=int(choice)<=len(entries): break
+        print('Выберите номер из списка или 0.')
+    path,data=entries[int(choice)-1]
+    confirm('Откатить изменение «'+transaction_label(data)+'»')
+    rollback(path)
+    print('Текущее состояние:',transaction_label(read(path/'transaction.json')))
 
 def service_command(action, label):
     supported()
@@ -97,32 +166,185 @@ def client_probe():
 
 def quick():
     supported(); file=STATE/'quick-setup.json'; progress=read(file) if file.exists() else {'completed':[]}
-    steps=[('prepare','Подготовка сервера',system.prepare),('panel','Установка 3x-ui',xui.install),('https','HTTPS',certificates.certificates),('access','Настройки доступа панели',xui.configure),('reality','VLESS Reality',proxy.reality),('client','Проверка клиента',client_probe),('cascade','Каскад RU → EU (для роли RU)',proxy.routing),('diagnostics','Итоговая диагностика',report)]
+    steps=[('prepare','Подготовить сервер',system.prepare),('panel','Установить 3x-ui',xui.install),('https','Настроить HTTPS (если нужен)',certificates.certificates),('access','Настроить доступ к панели (если нужно)',xui.configure),('reality','Создать VLESS Reality',proxy.reality),('client','Проверить клиентскую VLESS-ссылку',client_probe),('cascade','Настроить каскад (только для RU-сервера)',proxy.routing),('diagnostics','Проверить состояние сервера',report)]
+    print('Мастер не переустанавливает и не меняет ничего автоматически. Если панель уже работает, пропустите установку.')
     index=0
     while index<len(steps):
-        key,label,action=steps[index]; print('\nШаг',index+1,label,'—', 'выполнен' if key in progress['completed'] else 'ожидает')
-        choice=input('run — выполнить / skip — пропустить / back — назад / exit — сохранить и выйти: ').strip()
-        if choice=='exit': return
-        if choice=='back': index=max(0,index-1); continue
-        if choice=='skip': index+=1; continue
-        if choice!='run': continue
+        key,label,action=steps[index]; print('\nШаг',index+1,'из',len(steps),'—',label)
+        if key in progress['completed']: print('Ранее отмечен выполненным. Текущее состояние не проверено.')
+        print('1. Открыть шаг\n2. Пропустить / перейти дальше\n3. Предыдущий шаг\n0. Выйти (прогресс сохранён)')
+        choice=input('Выбор: ').strip().lower()
+        if choice in ('0','exit'): return
+        if choice in ('3','back'): index=max(0,index-1); continue
+        if choice in ('2','skip'): index+=1; continue
+        if choice not in ('1','run'): continue
         try: action()
-        except (Error,OSError,ValueError) as e: print('Шаг не завершён:',redact(str(e))); continue
+        except (Error,OSError,ValueError,KeyError) as e: print('Шаг не завершён:',redact(str(e))); continue
+        if input('Отметить шаг выполненным? [да/НЕТ]: ').strip().lower() not in ('да','д','y','yes'): continue
         if key not in progress['completed']: progress['completed'].append(key)
         private_dir(STATE); write(file,progress); index+=1
-    print('Мастер завершён. Результаты шагов сохранены:',file)
+    print('Все шаги просмотрены. Отмеченные и пропущенные шаги не заменяют проверку подключения.')
+
+def diagnostic_run(online=False, detailed=False):
+    if online: print('Будут проверены DNS, HTTPS и внешние IP; это может занять некоторое время.')
+    result=system.diagnostics(online)
+    if detailed: system.print_report(result)
+    else: dashboard.print_diagnostics(result)
+    print('Рекомендации:',*result.get('recommendations',[]),sep='\n  ')
+
+def diagnostics_menu():
+    select('Информация о сервере',[
+        ('Состояние сервера',dashboard.print_status),
+        ('Диагностика сервера',diagnostic_run),
+        ('Проверить интернет',lambda:diagnostic_run(True)),
+        ('Подробный отчёт',lambda:diagnostic_run(False,True))])
+
+def panel_menu():
+    select('Управление 3x-ui',[
+        ('Запуск и остановка',service_action),
+        ('Установка и обновление',xui.install),
+        ('Адрес и порт панели',xui.configure),
+        ('Логин и пароль',xui.credentials),
+        ('SSL / HTTPS',certificates.certificates),
+        ('Журнал ошибок',xray_logs),
+        ('Оригинальное меню 3x-ui',xui.official_menu)],
+        header=lambda:print('Статус:',dashboard.service_state()))
+
+def xray_menu():
+    select('Xray — расширенные операции',[
+        ('Проверить версию и конфигурацию Xray',xray_check),
+        ('Обновить Xray отдельно от панели',xui.xray_update)])
+
+def vpn_menu():
+    select('Настройка VPN',[
+        ('Создать или изменить VPN',proxy.reality),
+        ('Проверить ссылку VLESS',client_probe),
+        ('Обслуживание Xray',xray_menu)])
+
+def cascade_menu():
+    select('Каскад RU — EU',[
+        ('Настроить каскад',proxy.routing),
+        ('Проверить ссылку второго сервера',client_probe)],
+        intro='Каскад направляет VPN-трафик через второй VPS. Настройку запускайте на RU-сервере.')
+
+def network_traffic():
+    print('Сетевые счётчики интерфейсов (не месячный расход и не скорость).')
+    print('Сбрасываются при перезагрузке или пересоздании интерфейса; не суммируются из-за виртуальных интерфейсов.')
+    found=False
+    for path in sorted(Path('/sys/class/net').glob('*')):
+        if path.name=='lo': continue
+        try:
+            rx=int((path/'statistics/rx_bytes').read_text()); tx=int((path/'statistics/tx_bytes').read_text())
+        except (OSError,ValueError): continue
+        found=True; print(f'{path.name}: принято {rx/1024**3:.3f} ГиБ | отправлено {tx/1024**3:.3f} ГиБ')
+    if not found: print('Нет доступных счётчиков.')
+
+def network_advanced_menu():
+    select('Расширенные настройки сети',[
+        ('Проверить сохранность IP после перезагрузки',network.verify_persistent),
+        ('Технические данные сети (JSON)',lambda:print(json.dumps(network.inspect(),ensure_ascii=False,indent=2)))])
+
+def ip_header():
+    addresses=dashboard.addresses()
+    for key,label in (('inet','IPv4'),('inet6','IPv6')):
+        print(label+':', ('; '.join(addresses.get(key,[])) or 'нет адресов') if addresses is not None else 'не удалось определить')
+
+def ip_menu():
+    select('Управление IP-адресами',[
+        ('Сменить IPv4',lambda:ip_edit.edit('replace',4)),
+        ('Сменить IPv6',lambda:ip_edit.edit('replace',6)),
+        ('Добавить IP',lambda:ip_edit.edit('add')),
+        ('Удалить IP',lambda:ip_edit.edit('delete')),
+        ('Выбрать исходящий IP',network.change),
+        ('Проверить IP',network.check_addresses),
+        ('Откатить незавершённое изменение',transaction_rollback),
+        ('Последняя проверка IP',network.show_saved_addresses)],header=ip_header)
+
+def network_menu():
+    select('Настройка интернета',[
+        ('Проверить интернет',lambda:diagnostic_run(True)),
+        ('Настроить DNS',system.dns),
+        ('Расход трафика',network_traffic),
+        ('Расширенные настройки сети',network_advanced_menu)])
+
+def ssh_menu():
+    select('Доступ к серверу по SSH',[
+        ('Добавить публичный SSH-ключ',security.ssh_keys),
+        ('Отключить SSH-пароль после проверки ключа',security.harden_ssh)])
+
+def ports_menu():
+    select('Управление портами',[
+        ('Проверить порты и правила доступа',security.audit),
+        ('Настроить разрешённые порты (UFW)',security.firewall),
+        ('Ограничить доступ к панели по IP',security.restrict_panel)])
+
+def security_menu():
+    select('Безопасность',[
+        ('Проверить безопасность',security.audit),
+        ('Настроить SSH',ssh_menu),
+        ('Защита от подбора пароля (Fail2ban)',security.fail2ban)])
+
+def backup_menu():
+    select('Резервные копии',[
+        ('Создать копию',backup_create),
+        ('Список копий',backup_list),
+        ('Восстановить копию',backup_restore),
+        ('Откатить незавершённое изменение',transaction_rollback),
+        ('История изменений',transactions),
+        ('Проверить копию',backup_verify)],
+        intro='Сохраняются поддерживаемые настройки, а не весь диск VPS.')
+
+def manager_update_menu():
+    select('Обновление VPS Manager',[
+        ('Установить изменения с GitHub (ветка main)',updates.github_update),
+        ('Установить релиз из файла или настроенного источника',updates.update),
+        ('Вернуть предыдущую версию менеджера',updates.previous)])
+
+def advanced_menu():
+    select('Обслуживание сервера',[
+        ('Обновить Linux',system.upgrade),
+        ('Установить зависимости',system.prepare),
+        ('Настроить время',system.ntp),
+        ('Обновить VPS Manager',manager_update_menu),
+        ('Настроить новый VPS',quick),
+        ('Справка',help_menu)])
+
+def help_menu():
+    print("""
+КАК ПОЛЬЗОВАТЬСЯ VPS MANAGER
+Введите цифру нужного пункта и нажмите Enter. 0 — назад или выход.
+Если программа просит ввести адрес, пароль или другой параметр, следуйте подсказке.
+Для подтверждений: 1 — да, 0 или пустой Enter — нет (также можно написать да/нет).
+В отдельных мастерах читайте указанный вариант по умолчанию в квадратных скобках.
+
+Первый запуск: 1 — посмотреть состояние. Затем 9 → 1 — сохранить копию настроек.
+Новый пустой сервер: 10 → 5 — пошаговая настройка. Рабочий сервер не переустанавливайте.
+Смена IP: 2 → 3 (добавить выданный хостингом адрес); подтвердите вход через новый IP.
+Затем в новой SSH-сессии: 2 → 1 или 2, чтобы заменить старый адрес.
+Если новый IP не работает через текущий шлюз, не удаляйте старый. Обратитесь к хостингу.
+Рискованные сетевые изменения защищены таймером отката там, где он предусмотрен.
+Обновление Linux и родное меню 3x-ui не имеют общего автоматического отката.
+
+IP — адрес сервера; IPv4 выглядит как 203.0.113.10, IPv6 — как 2001:db8::10.
+Маска (/24, /64 и т. п.) и шлюз (выход из сети) выдаются хостингом.
+DNS — преобразует названия сайтов в IP. SSH — вход на сервер через терминал.
+3x-ui — панель VPN; Xray — программа, которая передаёт VPN-трафик.
+Каскад — передача трафика через второй сервер. Firewall — правила доступа.
+""")
+
 
 def menu():
     select('VPS Manager '+display_version(),[
-      ('Подготовка сервера',lambda:select('Подготовка',[('Проверить и установить пакеты',system.prepare),('DNS Manager',system.dns),('NTP',system.ntp),('APT upgrade отдельно',system.upgrade)])),
-      ('Установка / управление 3x-ui',lambda:select('3x-ui',[('Установить / обновить / сменить версию',xui.install),('Настройки панели',xui.configure),('Сменить логин и пароль',xui.credentials),('Служба x-ui',service_action),('Версия и проверка Xray',xray_check),('Обновить Xray отдельно',xui.xray_update),('Журнал (с маскированием)',xray_logs),('Открыть оригинальное меню 3x-ui (x-ui)',xui.official_menu)])),
-      ('Управление IPv4 / IPv6',lambda:select('Сеть',[('Текущее состояние',lambda:print(json.dumps(network.inspect(),ensure_ascii=False,indent=2))),('Добавить адрес и изменить исходящий IP',network.change),('Проверить после перезагрузки',network.verify_persistent),('Узнать IPv4 и IPv6 и сохранить результат',network.check_addresses),('Показать сохранённые IPv4 и IPv6',network.show_saved_addresses)])),
-      ('Настройка VLESS Reality',proxy.reality),('Каскад RU → EU',proxy.routing),('SSL-сертификаты',certificates.certificates),
-      ('Безопасность VPS',lambda:select('Безопасность',[('Аудит — посмотреть порты и firewall, без изменений',security.audit),('Firewall — настроить правила UFW',security.firewall),('Ограничить доступ к панели по IP',security.restrict_panel),('Добавить публичный SSH-ключ',security.ssh_keys),('Отключить парольный SSH после проверки ключа',security.harden_ssh),('Fail2ban — защита SSH от подбора пароля',security.fail2ban)])),
-      ('Диагностика',lambda:select('Диагностика',[('Общий отчёт',report),('Тест VLESS-клиента',client_probe),('Проверка Xray JSON',xray_check)])),
-      ('Резервные копии и восстановление',lambda:select('Копии',[('Создать',backup_create),('Список',backup_list),('Проверить',backup_verify),('Восстановить',backup_restore),('Транзакции',transactions),('Откатить транзакцию',transaction_rollback)])),
-      ('Обновление VPS Manager',lambda:select('Обновление',[('Проверить и установить изменения с GitHub',updates.github_update),('Установить релиз из файла или другого настроенного источника',updates.update),('Вернуть предыдущую версию',updates.previous)])),
-      ('Быстрая настройка нового VPS',quick)])
+        ('Информация о сервере',diagnostics_menu),
+        ('Управление IP-адресами',ip_menu),
+        ('Настройка интернета',network_menu),
+        ('Управление 3x-ui',panel_menu),
+        ('Настройка VPN',vpn_menu),
+        ('Настройка каскада RU — EU',cascade_menu),
+        ('Управление портами',ports_menu),
+        ('Безопасность',security_menu),
+        ('Резервные копии',backup_menu),
+        ('Обслуживание сервера',advanced_menu)],header=dashboard.print_status,back='Выход',refresh=True)
 
 def main():
     parser=argparse.ArgumentParser(description='VPS Manager — Debian 12/13, Ubuntu 22.04/24.04')
@@ -145,7 +367,7 @@ def main():
             root()
             if not __import__('re').fullmatch('[0-9a-f]{32}',args.id): raise Error('Неверный ID.')
             rollback(STATE/'transactions'/args.id); return 0
-        functions={'prepare':system.prepare,'dns':system.dns,'ntp':system.ntp,'backup':backup_create,'list-backups':backup_list,'restore':backup_restore,'transactions':transactions,'network':network.change,'network-verify':network.verify_persistent,'xui':xui.install,'reality':proxy.reality,'routing':proxy.routing,'ssl':certificates.certificates,'security':security.firewall,'update':updates.update,'quick-setup':quick,'install-local':lambda:(supported(),updates.deploy(Path(__file__).resolve().parents[1]))}
+        functions={'prepare':system.prepare,'dns':system.dns,'ntp':system.ntp,'backup':backup_create,'list-backups':backup_list,'restore':backup_restore,'transactions':lambda:transactions(raw=True),'network':network.change,'network-verify':network.verify_persistent,'xui':xui.install,'reality':proxy.reality,'routing':proxy.routing,'ssl':certificates.certificates,'security':security.firewall,'update':updates.update,'quick-setup':quick,'install-local':lambda:(supported(),updates.deploy(Path(__file__).resolve().parents[1]))}
         if args.command in ('list-backups','transactions'): functions[args.command](); return 0
         root()
         with lock(): functions.get(args.command,menu)()

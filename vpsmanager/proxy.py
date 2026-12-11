@@ -43,8 +43,8 @@ def reality():
         if not any(i.get('port')==number and i.get('enable') for i in after): raise Error('Inbound не появился.')
         private_dir(STATE/'clients'); output=STATE/'clients'/f'reality-{number}.txt'; write(output,uri+'\n')
         print('VLESS URI сохранён в',output,'(0600).')
-        if input('Показать URI в терминале? [y/N]: ').lower()=='y': print(uri)
-        if input('Показать QR (нужен qrencode)? [y/N]: ').lower()=='y':
+        if input('Показать URI в терминале? [да/НЕТ]: ').strip().lower() in ('да','д','yes','y'): print(uri)
+        if input('Показать QR (нужен qrencode)? [да/НЕТ]: ').strip().lower() in ('да','д','yes','y'):
             try: print(run(['qrencode','-t','ANSIUTF8'],input=uri).stdout)
             except Error: print('QR недоступен: установите qrencode. Клиентская ссылка уже сохранена.')
         finish(tx,'Подключение клиентом проверено и inbound нужно сохранить')
@@ -155,7 +155,7 @@ def build_cascade(config,outbound,tags,mode='ru-direct-eu',exceptions=None,prior
 
 def select_cascade_inbounds(entries):
     if not entries:
-        print('В панели нет inbound. Сначала создайте подключение в пункте 4 или в 3x-ui.')
+        print('В панели нет inbound. Сначала создайте подключение в разделе VPN или в 3x-ui.')
         return []
     choices=[entry for entry in entries if entry.get('enable',True) and isinstance(entry.get('tag'),str) and entry['tag'].strip()]
     if not choices:
@@ -164,9 +164,9 @@ def select_cascade_inbounds(entries):
     for index,entry in enumerate(choices,1):
         print(str(index)+'. '+str(entry.get('remark') or 'Без названия')+' | порт '+str(entry.get('port'))+' | '+str(entry.get('protocol'))+' | тег '+entry['tag'])
     while True:
-        answer=input('Номера подключений через запятую; all — все; 0/Enter — назад: ').strip().lower()
+        answer=input('Номера подключений через запятую; все (или all) — все; 0/Enter — назад: ').strip().lower()
         if answer in ('','0'): return []
-        if answer=='all': return list(dict.fromkeys(entry['tag'] for entry in choices))
+        if answer in ('all','все'): return list(dict.fromkeys(entry['tag'] for entry in choices))
         try: indices=[int(item.strip())-1 for item in answer.split(',')]
         except ValueError:
             print('Введите номера из списка, например 1 или 1,2.'); continue
@@ -183,11 +183,18 @@ def routing():
     try: print(redact(outbound_probe(outbound)))
     except Error:
         confirm('EU не прошёл тест подключения. Применить несмотря на недоступность EU')
-    mode=input('Шаблон ru-direct-eu / all-eu / custom [ru-direct-eu]: ').strip() or 'ru-direct-eu'
+    print('Куда направлять трафик выбранных подключений?\n1. Россия напрямую, остальное через EU (по умолчанию)\n2. Весь трафик через EU\n3. Свои исключения из JSON\n0. Отмена')
+    mode=input('Выбор [1]: ').strip() or '1'
+    if mode=='0': return
+    mode={'1':'ru-direct-eu','2':'all-eu','3':'custom'}.get(mode,mode)
+    if mode not in ('ru-direct-eu','all-eu','custom'): raise Error('Выберите 1, 2 или 3.')
     exceptions={}
     if mode=='custom': exceptions=read(input('JSON-файл исключений {"domain": [...], "ip": [...]}: ').strip())
     old=panel.template(); print('Существующих правил:',len(old.get('routing',{}).get('rules',[])))
-    priority=input('Приоритет каскада first (перед старыми) / last (после старых) [last]: ').strip() or 'last'
+    print('Порядок правил:\n1. После существующих правил (по умолчанию)\n2. Перед существующими правилами (может изменить их действие)\n0. Отмена')
+    priority=input('Выбор [1]: ').strip() or '1'
+    if priority=='0': return
+    priority={'1':'last','2':'first'}.get(priority,priority)
     if priority not in ('first','last'): raise Error('Неверный приоритет.')
     if priority=='first': confirm('Каскад получит приоритет перед существующими блокирующими и другими правилами выбранных inbound')
     new=build_cascade(old,outbound,tags,mode,exceptions,priority)

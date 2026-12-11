@@ -45,7 +45,7 @@ def print_report(report):
 
 def prepare():
     supported(); print_report(diagnostics(True)); install_packages(PACKAGES)
-    if input('Настроить синхронизацию времени? [y/N]: ').lower()=='y': ntp()
+    if input('Настроить синхронизацию времени? [да/НЕТ]: ').strip().lower() in ('да','д','yes','y'): ntp()
     print_report(diagnostics(True))
 
 def ntp():

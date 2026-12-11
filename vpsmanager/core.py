@@ -1,7 +1,7 @@
 """VPS Manager runtime: no shell interpolation, private state, redacted logs."""
 import contextlib, datetime, hashlib, ipaddress, json, os, re, socket, subprocess, tempfile, time
 from pathlib import Path
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 STATE = Path(os.environ.get('VPS_MANAGER_STATE', '/var/lib/vps-manager'))
 
 def display_version():
@@ -88,7 +88,7 @@ def supported():
     if not Path('/run/systemd/system').exists(): raise Error('Нужна система с работающим systemd.')
 
 def confirm(message):
-    if input(message+' [да/НЕТ]: ').strip().lower() not in ('да','yes','y'): raise Error('Операция отменена.')
+    if input(message+' [1 — да / 0 или Enter — нет]: ').strip().lower() not in ('1','да','д','yes','y'): raise Error('Операция отменена.')
 
 def port(value):
     try: n=int(value)
